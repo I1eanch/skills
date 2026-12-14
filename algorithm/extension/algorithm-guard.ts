@@ -406,6 +406,8 @@ const DESTRUCTIVE_COMMANDS: Array<[label: string, pattern: RegExp]> = [
 	["удаление инфраструктуры", /\b(kubectl\s+delete|terraform\s+destroy|docker\s+(volume\s+rm|system\s+prune)|vercel\s+(rm|remove)\b|wrangler\s+[^|;&]*\bdelete\b|gcloud\s+[^|;&]*\bdelete\b|aws\s+[^|;&]*(\bdelete-|\bs3\s+rm\b))/],
 ];
 const MCP_DESTRUCTIVE = /^xd:\/\/(mcp__[a-z0-9_]*?(delete|archive|drop|remove|unpublish|revoke|truncate)[a-z0-9_]*)/i;
+/** OMP ≥ 19.4: MCP tools run as bash commands; match only in command position, never `--help`. */
+const MCP_DESTRUCTIVE_COMMAND = /(?:^\s*|[\n|;&(]\s*)(mcp__[a-z0-9_]*?(delete|archive|drop|remove|unpublish|revoke|truncate)[a-z0-9_]*)(?![a-z0-9_])(?![^|;&\n]*\s--help\b)/i;
 
 /** Label of a destructive operation performed by this tool call, or null. */
 export function destructiveOp(toolName: string, input: Record<string, unknown> | undefined): string | null {
@@ -417,6 +419,8 @@ export function destructiveOp(toolName: string, input: Record<string, unknown> |
 	if (toolName !== "bash") return null;
 	const command = typeof input?.command === "string" ? input.command : "";
 	if (DB_CLIENT.test(command) && SQL_DESTRUCTIVE.test(command)) return "SQL DROP / TRUNCATE / DELETE";
+	const mcp = MCP_DESTRUCTIVE_COMMAND.exec(command);
+	if (mcp) return `MCP ${mcp[1]}`;
 	return DESTRUCTIVE_COMMANDS.find(([, pattern]) => pattern.test(command))?.[0] ?? null;
 }
 

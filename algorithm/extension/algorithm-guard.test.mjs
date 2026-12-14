@@ -291,6 +291,9 @@ try {
 		bash("kubectl delete pod web-1"),
 		["write", { path: "xd://mcp__n8n_archive_workflow", content: "{}" }],
 		["write", { path: "xd://mcp__lific_delete", content: "{}" }],
+		bash(`mcp__n8n_archive_workflow -j '{"workflowId":"1"}'`),
+		bash(`cd ~ && mcp__hindsight_delete_document -j '{"document_id":"x"}'`),
+		bash("mcp__n8n_unpublish_workflow --workflowId 1 | tail -3"),
 	];
 	for (const [tool, input] of destructive) assert.ok(destructiveOp(tool, input), JSON.stringify(input));
 	const harmless = [
@@ -302,6 +305,9 @@ try {
 		bash("curl -s https://api.example.com/delete-requests"),
 		bash("npm run test -- --reporter=dot"),
 		["write", { path: "xd://mcp__n8n_search_workflows", content: "{}" }],
+		bash(`mcp__n8n_search_workflows -j '{"query":"delete"}'`),
+		bash("grep -n mcp__n8n_archive_workflow notes.md"),
+		bash("mcp__n8n_archive_workflow --help"),
 		["read", { path: "/tmp/DROP TABLE.txt" }],
 	];
 	for (const [tool, input] of harmless) assert.equal(destructiveOp(tool, input), null, JSON.stringify(input));
