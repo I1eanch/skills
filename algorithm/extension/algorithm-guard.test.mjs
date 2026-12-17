@@ -16,7 +16,8 @@ assert.equal(WORK_ROOT, join(home, ".claude", "MEMORY", "WORK"));
 const prd = ({ fm = {}, criteria = [], verification = "", outcome = "", askCheck = "- ✓ «Тестовая задача» → сделано" } = {}) => {
 	const live = criteria.filter(([, , text]) => !text?.startsWith("[DROPPED"));
 	const front = {
-		algorithm: '"4.1-omp"',
+		algorithm: '"4.2-omp"',
+		session_id: "session-a", project: home,
 		task: "Тестовая задача",
 		stated_goal: '"сделай тестовую задачу"',
 		slug: "20260924-120000_test",
@@ -191,7 +192,7 @@ try {
 		on: (name, handler) => { handlers[name] = handler; },
 		registerCommand: (name, command) => { commands[name] = command; },
 	});
-	const ctx = { cwd: home };
+	const ctx = { cwd: home, sessionManager: { getSessionId: () => "session-a", getBranch: () => [], getEntries: () => [] } };
 	await handlers.before_agent_start({ prompt: "Сделай миграцию", systemPrompt: [] });
 
 	const runDir = join(WORK_ROOT, "20260924-120000_test");
@@ -208,23 +209,22 @@ try {
 	assert.equal(await handlers.tool_call({ toolName: "write", toolCallId: "w3", input: { path: prdPath, content: valid } }, ctx), undefined);
 	assert.equal(await handlers.tool_call({ toolName: "write", toolCallId: "w4", input: { path: join(runDir, "notes.md"), content: bad } }, ctx), undefined);
 
-	// edit, оставивший PRD невалидным, превращается в ошибку с объяснением.
-	writeFileSync(prdPath, bad);
-	const edited = await handlers.tool_result({
-		toolName: "edit",
-		toolCallId: "e1",
-		isError: false,
-		input: { input: `[${prdPath}#A1B2]\nPUT 3.=3:\n+phase: complete\n` },
-		content: [{ type: "text", text: "ok" }],
-	}, ctx);
-	assert.equal(edited?.isError, true);
-	assert.match(edited.content.at(-1).text, /complete при 1\/2/);
+	const put = content => handlers.tool_call({ toolName: "write", input: { path: prdPath, content } }, ctx);
+	assert.match((await put(prd({ fm: { slug: undefined } }))).reason, /slug/);
+	writeFileSync(prdPath, prd({ fm: { algorithm: "4.1-omp", session_id: undefined, project: undefined } }));
+	const migration = prd({ fm: { phase: "observe" } });
+	assert.equal((await put(migration)).block, true);
+	ctx.hasUI = true;
+	ctx.ui = { confirm: async () => true };
+	assert.equal(await put(migration), undefined);
+	assert.equal((await put(valid)).block, true);
+	ctx.hasUI = false;
 	writeFileSync(prdPath, valid);
-	assert.equal(await handlers.tool_result({
-		toolName: "edit", toolCallId: "e2", isError: false,
-		input: { input: `[${prdPath}#A1B2]\nPUT 3.=3:\n+phase: complete\n` },
-		content: [{ type: "text", text: "ok" }],
-	}, ctx), undefined);
+	const edited = await handlers.tool_call({ toolName: "edit", input: { input: `[${prdPath}#A1B2]\nPUT 3.=3:\n+phase: complete\n` } }, ctx);
+	assert.equal(edited.block, true);
+	assert.equal((await handlers.tool_call({ toolName: "write", input: { path: prdPath, content: advanced("reviewer:Fake") } }, ctx)).block, true);
+	const info = await handlers.tool_result({ toolName: "read", input: { path: "skill://algorithm" }, content: [] }, ctx);
+	assert.match(info.content.at(-1).text, /session-a/);
 
 	// Advisor: только ревью-инструменты и без входа в Algorithm.
 	await handlers.before_agent_start({ prompt: "### Session update\n\n**agent**:\nработаю", systemPrompt: [] });
@@ -276,9 +276,10 @@ try {
 	assert.match(isaNotes[2].message, /ISA\.md не найден/);
 
 	// --- Nudge-слой ---
-	const { destructiveOp, hasActivePrd } = guard;
+	const { destructiveOp } = guard;
 	const bash = (command) => ["bash", { command }];
 	const destructive = [
+		...[" rm -rf build", "if true; then rm -rf x; fi", "for d in a; do rm -rf $d; done", "find . -exec rm -rf {} +", "ls | xargs rm -rf", "(rm -rf x)", "/usr/bin/rm -rf x", "FOO=1 rm -rf x", "command rm -rf x"].map(bash),
 		bash(`psql "$DB" -c "DROP TABLE amocrm_loss_reasons"`),
 		bash(`psql "$DB" -c 'delete from tasks where id = 1'`),
 		bash("git push --force origin feature"),
@@ -297,6 +298,7 @@ try {
 	];
 	for (const [tool, input] of destructive) assert.ok(destructiveOp(tool, input), JSON.stringify(input));
 	const harmless = [
+		bash("rm -f -other"),
 		bash(`grep -rn "DROP TABLE" supabase/migrations`),
 		bash("git log --grep=delete --oneline"),
 		bash(`echo "DELETE FROM tasks"`),
@@ -321,23 +323,13 @@ try {
 		h.before_agent_start({ prompt: "работаю", systemPrompt });
 		const call = async (toolName, input, isError = false) => {
 			const blocked = await h.tool_call({ toolName, toolCallId: "n", input }, ctx);
+			if (blocked) return { blocked };
 			const result = await h.tool_result({ toolName, toolCallId: "n", input, isError, content: [{ type: "text", text: "ok" }] }, ctx);
 			return { blocked, result, nudge: result?.content?.at(-1)?.text ?? "" };
 		};
 		return { h, call };
 	};
-	assert.equal(hasActivePrd(), false);
-
-	// Разрушающая операция без активного PRD: подсказка, результат не ошибка, вызов не блокирован; повтор — тишина.
-	const s1 = session();
-	const drop = await s1.call(...bash(`psql "$DB" -c "DROP TABLE x"`));
-	assert.equal(drop.blocked, undefined);
-	assert.match(drop.nudge, /разрушающая операция — SQL DROP[\s\S]*authority[\s\S]*baseline/);
-	assert.equal(drop.result.isError, undefined);
-	assert.equal((await s1.call(...bash(`psql "$DB" -c "DROP TABLE y"`))).result, undefined);
-	assert.match((await s1.call(...bash("git push --force origin f"))).nudge, /git push с перезаписью/);
-	// Неуспешная команда ничего не разрушила — подсказки нет.
-	assert.equal((await session().call(...bash("gh repo delete x --yes"), true)).result, undefined);
+	for (const op of [...destructive, bash("rm -rf build")]) assert.equal((await session().call(...op)).blocked.block, true);
 
 	// Длинная сессия: одна подсказка на пороге вызовов, дальше тишина.
 	const s2 = session();
@@ -357,13 +349,23 @@ try {
 	await s4.call("write", { path: join(WORK_ROOT, "20260925-000000_nudge", "PRD.md"), content: "черновик" });
 	for (let i = 0; i < 6; i += 1) assert.equal((await s4.call("read", { path: `/tmp/g${i}` })).result, undefined);
 
-	// Активный PRD 4.1-omp на диске снимает обе подсказки.
 	const activeDir = join(WORK_ROOT, "20260925-000001_active");
 	mkdirSync(activeDir, { recursive: true });
-	writeFileSync(join(activeDir, "PRD.md"), prd({ criteria: [[false, "ISC-1"]] }));
-	assert.equal(hasActivePrd(), true);
+	const activate = (fm = {}) => writeFileSync(join(activeDir, "PRD.md"), prd({ fm: { slug: "20260925-000001_active", effort: "advanced", ...fm }, criteria: [[false, "ISC-1"]] }));
 	const s5 = session();
-	assert.equal((await s5.call(...bash("kubectl delete pod web"))).result, undefined);
+	const op = bash("kubectl delete pod web");
+	let prompts = 0;
+	ctx.hasUI = true;
+	ctx.ui = { confirm: async () => ++prompts > 1 };
+	for (const fields of [{ session_id: "b" }, { project: "/other" }, { phase: "plan" }, { effort: "standard" }]) {
+		activate(fields);
+		assert.equal((await session().call(...op)).blocked.block, true);
+	}
+	assert.equal(prompts, 0);
+	activate();
+	assert.equal((await s5.call(...op)).blocked.block, true);
+	assert.equal((await s5.call(...op)).blocked, undefined);
+	assert.equal(prompts, 2);
 	for (let i = 0; i < 6; i += 1) assert.equal((await s5.call("read", { path: `/tmp/h${i}` })).result, undefined);
 	rmSync(activeDir, { recursive: true });
 
@@ -380,13 +382,6 @@ try {
 	for (let i = 0; i < 4; i += 1) assert.equal((await s2.call("read", { path: `/tmp/r${i}` })).result, undefined);
 	assert.match((await s2.call("read", { path: "/tmp/r5" })).nudge, /5 вызовов инструментов/);
 
-	// Невалидная правка PRD на пороге длинной сессии: ошибка PRD остаётся ошибкой, а подсказки нет — PRD заведён.
-	const s6 = session();
-	for (let i = 0; i < 4; i += 1) await s6.call("read", { path: `/tmp/k${i}` });
-	const both = await s6.call("edit", { input: `[${prdPath}#A1B2]\nPUT 3.=3:\n+phase: complete\n` });
-	assert.equal(both.result.isError, true);
-	assert.match(both.nudge, /complete при 1\/2/);
-	assert.doesNotMatch(both.nudge, /подсказка/);
 
 	console.log("algorithm-guard: all checks passed");
 } finally {

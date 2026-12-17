@@ -1,5 +1,5 @@
 /**
- * Algorithm 4.1-omp guard — deterministic checks the Algorithm prompt cannot enforce.
+ * Algorithm 4.2-omp guard — deterministic checks the Algorithm prompt cannot enforce.
  *
  * The method itself lives in `skill://algorithm`; this module only enforces the
  * invariants a model is known to break on its own:
@@ -17,7 +17,7 @@
  *   - non-complete terminal phases must explain themselves in `## Outcome`;
  *   - the Advisor role stays review-only and never enters Algorithm.
  *
- * Only PRDs whose frontmatter carries `algorithm: "4.1-omp"` are checked, so
+ * Only PRDs whose frontmatter carries `algorithm: "4.2-omp"` are checked, so
  * legacy v3.7 PRDs (still written by Claude Code) are never blocked.
  *
  * Self-contained on purpose: no imports from other working trees.
@@ -26,7 +26,9 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { createHash } from "node:crypto";
-import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import { reviewError } from "../review.ts";
+import { measure } from "../metrics.ts";
 
 const HOME = process.env.HOME || homedir();
 export const WORK_ROOT = join(HOME, ".claude", "MEMORY", "WORK");
@@ -36,13 +38,12 @@ const TERMINAL: Record<string, true> = { complete: true, partial: true, blocked:
 const PHASES: Record<string, true> = { observe: true, plan: true, execute: true, verify: true, ...TERMINAL };
 const EFFORTS: Record<string, true> = { standard: true, advanced: true, deep: true };
 const ATTESTED_EFFORTS: Record<string, true> = { advanced: true, deep: true };
-export const ALGORITHM_VERSION = "4.1-omp";
-const REQUIRED_FIELDS = ["task", "stated_goal", "slug", "effort", "phase", "progress", "started", "updated"];
+export const ALGORITHM_VERSION = "4.2-omp";
+const REQUIRED_FIELDS = ["session_id", "project", "task", "stated_goal", "slug", "effort", "phase", "progress", "started", "updated"];
 
 /** `- [ ] ISC-3.1: …`, `- [x] ISC-A1: …`, `- [DEFERRED-VERIFY] ISC-7: …`; group 3 is the criterion text. */
 const CRITERION = /^\s*-\s*\[( |x|X|DEFERRED-VERIFY)\]\s*(ISC-A?\d+(?:\.\d+)*)(?!\w|\.\d)\s*:?\s*(.*)$/gm;
 const ISC_ID = /\bISC-A?\d+(?:\.\d+)*(?!\w|\.\d)/g;
-const SELF_ATTESTATION = /^(self|author|me|main|primary|agent)$/i;
 const COMMIT_SHA = /^[0-9a-f]{40}$/;
 const STALE_MS = 24 * 60 * 60 * 1000;
 
@@ -72,7 +73,7 @@ function section(text: string, title: string): string | null {
 	return (end === -1 ? rest : rest.slice(0, end)).join("\n");
 }
 
-/** Violations of the Algorithm 4.1-omp PRD contract; empty when valid or not a 4.1-omp PRD. */
+/** Violations of the Algorithm 4.2-omp PRD contract; empty when valid or not a 4.2-omp PRD. */
 export function validatePrd(text: string): string[] {
 	const fm = parseFrontmatter(text);
 	if (fm?.algorithm !== ALGORITHM_VERSION) return [];
@@ -130,13 +131,10 @@ export function validatePrd(text: string): string[] {
 			if (unmarked.length > 0) errors.push(`## Ask Check: строк без статуса ✓ / ✗ / SKIP: ${unmarked.length}`);
 		}
 
-		if (ATTESTED_EFFORTS[effort] === true) {
-			const verifiedBy = fm.verified_by ?? "";
-			if (!verifiedBy || SELF_ATTESTATION.test(verifiedBy)) {
-				errors.push(`effort ${effort}: complete требует verified_by от проверяющего (reviewer:<id> | loop_validate | user)`);
-			}
+		if (ATTESTED_EFFORTS[effort] || fm.verified_by) {
+			if (fm.verified_by === "loop_validate") errors.push(...validateLoopAttestation(fm));
+			else if (!/^reviewer:[\w.-]+$/.test(fm.verified_by ?? "")) errors.push("complete требует verified_by: reviewer:<id> или loop_validate");
 		}
-		if (/^(xd:\/\/)?loop_validate$/i.test(fm.verified_by?.trim() ?? "")) errors.push(...validateLoopAttestation(fm));
 
 		if (fm.isa) errors.push(...validateIsaReports(fm));
 	}
@@ -385,12 +383,7 @@ export function formatDoctor(report: DoctorReport): { message: string; level: "i
 
 const GUARD_PREFIX = `algorithm-guard: PRD нарушает контракт Algorithm ${ALGORITHM_VERSION} (skill://algorithm):\n- `;
 
-// --- Nudges ------------------------------------------------------------------------
-//
-// Deterministic reminders appended to a tool result. Each asks only about state the
-// model cannot see in its own context (what a destroyed resource owned, whether a run is
-// registered on disk), after LifeOS Algorithm v8.20.2 AlgorithmNudge. Nudges never block
-// and never turn a result into an error; subagents and the Advisor get none.
+// --- Предварительная проверка операций и подсказки ---
 
 const SUBAGENT_MARKER = "You are operating on a piece of work assigned to you by the main agent.";
 const ACTIVE_PRD_WINDOW_MS = 12 * 60 * 60 * 1000;
@@ -398,6 +391,7 @@ const DB_CLIENT = /\b(psql|pgcli|sqlite3|mysql|supabase\s+db\s+(execute|query))\
 const SQL_DESTRUCTIVE = /\b(DROP\s+(TABLE|SCHEMA|DATABASE|VIEW|MATERIALIZED\s+VIEW|FUNCTION|INDEX|TYPE|POLICY|TRIGGER|ROLE|EXTENSION)|TRUNCATE|DELETE\s+FROM|ALTER\s+TABLE\s+\S+\s+DROP)\b/i;
 /** Shell commands that destroy remote or shared state; `[^|;&]*` keeps a match inside one command. */
 const DESTRUCTIVE_COMMANDS: Array<[label: string, pattern: RegExp]> = [
+	["рекурсивное удаление", /(?:^|[;|&(\n{]|\b(?:then|do|else|sudo|command|time|env|xargs|exec)\s+|\b\w+=\S+\s+)\s*(?:[\w./-]+\/)?rm\s+(?:-[dfiIvWP]+\s+)*(?:-[dfiIvWPrR]*[rR][dfiIvWPrR]*|--recursive)(?=\s|$)/],
 	["git push с перезаписью или удалением ветки", /\bgit\s+push\b[^|;&]*(\s--force(-with-lease)?\b|\s-f\b|\s--delete\b|\s-d\b|\s:[\w./-]+)/],
 	["удаление через gh", /\bgh\s+(repo|release|secret|variable|label|cache|run|workflow)\s+delete\b/],
 	["DELETE через gh api", /\bgh\s+api\b[^|;&]*(-X|--method)\s*['"]?DELETE\b/i],
@@ -424,15 +418,27 @@ export function destructiveOp(toolName: string, input: Record<string, unknown> |
 	return DESTRUCTIVE_COMMANDS.find(([, pattern]) => pattern.test(command))?.[0] ?? null;
 }
 
-/** A 4.1-omp PRD in a non-terminal phase, written within the last 12 hours. */
-export function hasActivePrd(now = Date.now()): boolean {
-	if (!existsSync(WORK_ROOT)) return false;
-	return readdirSync(WORK_ROOT).some((name) => {
-		const prd = join(WORK_ROOT, name, "PRD.md");
-		if (!RUN_DIR.test(name) || !existsSync(prd) || now - statSync(prd).mtimeMs > ACTIVE_PRD_WINDOW_MS) return false;
-		const fm = parseFrontmatter(readFileSync(prd, "utf8")) ?? {};
-		return fm.algorithm === ALGORITHM_VERSION && TERMINAL[fm.phase ?? ""] !== true;
-	});
+function binding(ctx: ExtensionContext) {
+	return { session_id: ctx.sessionManager.getSessionId(), project: resolve(ctx.cwd) };
+}
+
+function belongs(fm: Record<string, string>, ctx: ExtensionContext, path: string) {
+	const scope = binding(ctx);
+	return !!scope.session_id && fm.session_id === scope.session_id && fm.project === scope.project
+		&& RUN_DIR.test(fm.slug ?? "") && !fm.slug.includes("/") && path === join(WORK_ROOT, fm.slug, "PRD.md");
+}
+
+function activeRuns(ctx: ExtensionContext) {
+	const runs: Record<string, string>[] = [];
+	if (!existsSync(WORK_ROOT)) return runs;
+	for (const name of readdirSync(WORK_ROOT)) {
+		const path = join(WORK_ROOT, name, "PRD.md");
+		if (!RUN_DIR.test(name) || !existsSync(path) || Date.now() - statSync(path).mtimeMs > ACTIVE_PRD_WINDOW_MS) continue;
+		const text = readFileSync(path, "utf8");
+		const fm = parseFrontmatter(text);
+		if (fm?.algorithm === ALGORITHM_VERSION && !TERMINAL[fm.phase] && belongs(fm, ctx, path) && !validatePrd(text).length) runs.push(fm);
+	}
+	return runs;
 }
 
 function positiveEnv(name: string, fallback: number): number {
@@ -452,14 +458,12 @@ export default function algorithmGuard(pi: ExtensionAPI): void {
 	const editedFiles = new Set<string>();
 	let prdTouched = false;
 	let longSessionNudged = false;
-	const destructiveNudged = new Set<string>();
 
 	pi.on("session_start", () => {
 		toolCalls = 0;
 		editedFiles.clear();
 		prdTouched = false;
 		longSessionNudged = false;
-		destructiveNudged.clear();
 	});
 
 	pi.on("before_agent_start", (event) => {
@@ -467,7 +471,7 @@ export default function algorithmGuard(pi: ExtensionAPI): void {
 		isSubagent = event.systemPrompt.some((part) => part.includes(SUBAGENT_MARKER));
 	});
 
-	pi.on("tool_call", (event, ctx) => {
+	pi.on("tool_call", async (event, ctx) => {
 		const input = event.input as Record<string, unknown> | undefined;
 		const path = typeof input?.path === "string" ? input.path : "";
 		if (isAdvisorTurn) {
@@ -481,60 +485,73 @@ export default function algorithmGuard(pi: ExtensionAPI): void {
 		}
 		const cwd = ctx?.cwd ?? process.cwd();
 		toolCalls += 1;
+		const label = destructiveOp(event.toolName, input);
+		if (label) {
+			const runs = activeRuns(ctx);
+			const run = runs[0];
+			if (isSubagent || runs.length !== 1 || run.phase !== "execute" || !ATTESTED_EFFORTS[run.effort] || run.progress.endsWith("/0")) {
+				return { block: true, reason: GUARD_PREFIX + label + ": нужен один PRD advanced/deep в execute с критериями. " + JSON.stringify(binding(ctx)) };
+			}
+			if (!ctx.hasUI || !await ctx.ui.confirm(label, run.slug + "\n" + String(input?.command ?? path + "\n" + input?.content))) {
+				return { block: true, reason: GUARD_PREFIX + "Нет подтверждения операции" };
+			}
+		}
 		const touched = event.toolName === "write" && path && !path.includes("://")
 			? [path]
 			: event.toolName === "edit" ? editedPaths(input?.input) : [];
 		for (const file of touched) {
 			editedFiles.add(expandPath(file, cwd));
-			if (isRunPrdPath(file, cwd)) prdTouched = true;
+			if (isRunPrdPath(file, cwd)) {
+				if (event.toolName === "edit" || isSubagent) return { block: true, reason: GUARD_PREFIX + "PRD записывает главный агент целиком через write" };
+				prdTouched = true;
+			}
 		}
 		if (event.toolName !== "write") return;
 		const content = typeof input?.content === "string" ? input.content : "";
 		if (!path || !isRunPrdPath(path, cwd)) return;
 		const errors = validatePrd(content);
+		const fm = parseFrontmatter(content);
+		const absolute = expandPath(path, cwd);
+		const prior = existsSync(absolute) ? parseFrontmatter(readFileSync(absolute, "utf8")) : null;
+		if (fm && (!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(fm.started) || !(Date.parse(fm.started) <= Date.now()))) {
+			errors.push("started: требуется время начала ISO 8601 с секундами и часовым поясом, не в будущем");
+		}
+		const upgrade = prior?.algorithm === "4.1-omp" && !TERMINAL[prior.phase] && prior.slug === fm?.slug
+			&& prior.stated_goal === fm?.stated_goal && fm?.phase === "observe" && ctx.hasUI
+			&& await ctx.ui.confirm("Перенести незакрытый PRD 4.1 в текущую сессию?", absolute);
+		if (fm?.algorithm !== ALGORITHM_VERSION || !belongs(fm, ctx, absolute) || (prior && !upgrade && !belongs(prior, ctx, absolute))) {
+			errors.push("Нужны версия " + ALGORITHM_VERSION + ", slug каталога и привязка " + JSON.stringify(binding(ctx)));
+		} else if (fm.phase === "complete" && fm.verified_by?.startsWith("reviewer:")) {
+			const issue = reviewError(ctx, fm.slug, fm.verified_by.slice(9));
+			if (issue) errors.push(issue);
+		}
 		if (errors.length > 0) return { block: true, reason: GUARD_PREFIX + errors.join("\n- ") };
 	});
 
 	pi.on("tool_result", (event, ctx) => {
 		if (isAdvisorTurn) return;
-		const cwd = ctx?.cwd ?? process.cwd();
 		const input = event.input as Record<string, unknown> | undefined;
-		const errors = event.toolName === "edit" && !event.isError
-			? editedPaths(input?.input)
-				.filter((path) => isRunPrdPath(path, cwd))
-				.flatMap((path) => {
-					const absolute = expandPath(path, cwd);
-					return existsSync(absolute) ? validatePrd(readFileSync(absolute, "utf8")) : [];
-				})
-			: [];
-
 		const nudges: string[] = [];
 		if (!isSubagent && !event.isError) {
-			const label = destructiveOp(event.toolName, input);
-			if (label && !destructiveNudged.has(label) && !hasActivePrd()) {
-				destructiveNudged.add(label);
-				nudges.push(`${NUDGE_PREFIX} выполнена разрушающая операция — ${label}, а активного PRD Algorithm нет. Что принадлежало этому ресурсу по данным его authority (API провайдера, каталог БД)? Перечисли это заново у источника истины, не через кеш, и проверь, что поток, который ресурс обслуживал, идёт на уровне baseline. Если работа продолжается — это задача для skill://algorithm.`);
+			if (event.toolName === "read" && (input?.path === "skill://algorithm" || input?.path === SKILL_PATH)) {
+				nudges.push("Algorithm: " + JSON.stringify({ ...binding(ctx), active: activeRuns(ctx).map(r => r.slug) }));
+			}
+			if (event.toolName === "write" && typeof input?.path === "string" && isRunPrdPath(input.path, ctx.cwd)) {
+				const fm = parseFrontmatter(String(input.content));
+				if (fm && TERMINAL[fm.phase]) nudges.push("Algorithm metrics: " + JSON.stringify(measure(ctx, fm.started)));
 			}
 			const deep = toolCalls >= nudgeCalls || editedFiles.size >= nudgeFiles;
-			if (deep && !longSessionNudged && !prdTouched && !hasActivePrd()) {
+			if (deep && !longSessionNudged && !prdTouched && !activeRuns(ctx).length) {
 				longSessionNudged = true;
 				nudges.push(`${NUDGE_PREFIX} в сессии уже ${toolCalls} вызовов инструментов и ${editedFiles.size} изменённых файлов, а PRD Algorithm не заведён. Задача всё ещё мелкая — или «готово» пора записать в PRD (skill://algorithm)?`);
 			}
 		}
 
-		if (errors.length === 0 && nudges.length === 0) return;
-		const notes = [
-			...(errors.length ? [`${GUARD_PREFIX}${errors.join("\n- ")}\nПравка применена; исправь PRD следующей правкой.`] : []),
-			...nudges,
-		];
-		return {
-			content: [...event.content, { type: "text", text: `\n${notes.join("\n\n")}` }],
-			...(errors.length ? { isError: true } : {}),
-		};
+		if (nudges.length) return { content: [...event.content, { type: "text", text: "\n" + nudges.join("\n") }] };
 	});
 
 	pi.registerCommand("algorithm-doctor", {
-		description: "Проверить Algorithm 4.1-omp: skill, незакрытые и невалидные PRD, мусор в MEMORY/WORK",
+		description: "Проверить Algorithm 4.2-omp: skill, незакрытые и невалидные PRD, мусор в MEMORY/WORK",
 		handler: async (_args, context) => {
 			const { message, level } = formatDoctor(runDoctor());
 			context.ui.notify(message, level);
