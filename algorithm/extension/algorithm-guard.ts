@@ -23,7 +23,7 @@
  * Self-contained on purpose: no imports from other working trees.
  */
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
@@ -389,9 +389,12 @@ const SUBAGENT_MARKER = "You are operating on a piece of work assigned to you by
 const ACTIVE_PRD_WINDOW_MS = 12 * 60 * 60 * 1000;
 const DB_CLIENT = /\b(psql|pgcli|sqlite3|mysql|supabase\s+db\s+(execute|query))\b/;
 const SQL_DESTRUCTIVE = /\b(DROP\s+(TABLE|SCHEMA|DATABASE|VIEW|MATERIALIZED\s+VIEW|FUNCTION|INDEX|TYPE|POLICY|TRIGGER|ROLE|EXTENSION)|TRUNCATE|DELETE\s+FROM|ALTER\s+TABLE\s+\S+\s+DROP)\b/i;
+/** Recursive `rm`; group-free so every invocation in a command can be inspected by `matchAll`. */
+const RECURSIVE_RM = /(?:^|[;|&(\n{]|\b(?:then|do|else|sudo|command|time|env|xargs|exec)\s+|\b\w+=\S+\s+)\s*(?:[\w./-]+\/)?rm\s+(?:-[dfiIvWP]+\s+)*(?:-[dfiIvWPrR]*[rR][dfiIvWPrR]*|--recursive)(?=\s|$)/g;
+/** Temp roots agents create scratch dirs in; recursive removal strictly inside them needs no confirmation. */
+const TEMP_ROOTS = [...new Set(["/tmp/", "/private/tmp/", "$TMPDIR/", "${TMPDIR}/", join(tmpdir(), "/"), join("/private", tmpdir(), "/")])];
 /** Shell commands that destroy remote or shared state; `[^|;&]*` keeps a match inside one command. */
 const DESTRUCTIVE_COMMANDS: Array<[label: string, pattern: RegExp]> = [
-	["рекурсивное удаление", /(?:^|[;|&(\n{]|\b(?:then|do|else|sudo|command|time|env|xargs|exec)\s+|\b\w+=\S+\s+)\s*(?:[\w./-]+\/)?rm\s+(?:-[dfiIvWP]+\s+)*(?:-[dfiIvWPrR]*[rR][dfiIvWPrR]*|--recursive)(?=\s|$)/],
 	["git push с перезаписью или удалением ветки", /\bgit\s+push\b[^|;&]*(\s--force(-with-lease)?\b|\s-f\b|\s--delete\b|\s-d\b|\s:[\w./-]+)/],
 	["удаление через gh", /\bgh\s+(repo|release|secret|variable|label|cache|run|workflow)\s+delete\b/],
 	["DELETE через gh api", /\bgh\s+api\b[^|;&]*(-X|--method)\s*['"]?DELETE\b/i],
@@ -402,6 +405,34 @@ const DESTRUCTIVE_COMMANDS: Array<[label: string, pattern: RegExp]> = [
 const MCP_DESTRUCTIVE = /^xd:\/\/(mcp__[a-z0-9_]*?(delete|archive|drop|remove|unpublish|revoke|truncate)[a-z0-9_]*)/i;
 /** OMP ≥ 19.4: MCP tools run as bash commands; match only in command position, never `--help`. */
 const MCP_DESTRUCTIVE_COMMAND = /(?:^\s*|[\n|;&(]\s*)(mcp__[a-z0-9_]*?(delete|archive|drop|remove|unpublish|revoke|truncate)[a-z0-9_]*)(?![a-z0-9_])(?![^|;&\n]*\s--help\b)/i;
+
+/** Path strictly inside a temp root, with no `..`, variables or substitutions that could escape it. */
+function isTempPath(arg: string): boolean {
+	const path = arg.replace(/["']/g, "");
+	const root = TEMP_ROOTS.find((prefix) => path.startsWith(prefix));
+	if (!root) return false;
+	const rest = path.slice(root.length);
+	return rest !== "" && !/[$`\\]|(?:^|\/)\.\.(?:\/|$)/.test(rest);
+}
+
+/** True when this `rm` invocation names at least one target and every target is a temp path. */
+function removesOnlyTemp(command: string, match: RegExpMatchArray): boolean {
+	const tokens = command.slice(match.index! + match[0].length).split(/[;|&\n)]/, 1)[0].split(/\s+/).filter(Boolean);
+	let targets = 0;
+	let options = true;
+	for (let i = 0; i < tokens.length; i++) {
+		const token = tokens[i];
+		if (/^\d*[<>]/.test(token)) {
+			if (/^\d*[<>]+$/.test(token)) i++;
+			continue;
+		}
+		if (options && token === "--") { options = false; continue; }
+		if (options && token.startsWith("-")) continue;
+		if (!isTempPath(token)) return false;
+		targets++;
+	}
+	return targets > 0;
+}
 
 /** Label of a destructive operation performed by this tool call, or null. */
 export function destructiveOp(toolName: string, input: Record<string, unknown> | undefined): string | null {
@@ -415,6 +446,8 @@ export function destructiveOp(toolName: string, input: Record<string, unknown> |
 	if (DB_CLIENT.test(command) && SQL_DESTRUCTIVE.test(command)) return "SQL DROP / TRUNCATE / DELETE";
 	const mcp = MCP_DESTRUCTIVE_COMMAND.exec(command);
 	if (mcp) return `MCP ${mcp[1]}`;
+	const removals = [...command.matchAll(RECURSIVE_RM)];
+	if (removals.some((match) => !removesOnlyTemp(command, match))) return "рекурсивное удаление";
 	return DESTRUCTIVE_COMMANDS.find(([, pattern]) => pattern.test(command))?.[0] ?? null;
 }
 

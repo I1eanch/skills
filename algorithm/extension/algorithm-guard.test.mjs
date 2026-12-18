@@ -280,6 +280,8 @@ try {
 	const bash = (command) => ["bash", { command }];
 	const destructive = [
 		...[" rm -rf build", "if true; then rm -rf x; fi", "for d in a; do rm -rf $d; done", "find . -exec rm -rf {} +", "ls | xargs rm -rf", "(rm -rf x)", "/usr/bin/rm -rf x", "FOO=1 rm -rf x", "command rm -rf x"].map(bash),
+		// Временные корни сами по себе, выход через `..`/переменные и смесь с путями вне temp — по-прежнему опасны.
+		...["rm -rf /tmp", "rm -rf /tmp/", "rm -rf $TMPDIR", "rm -rf /tmp/../Users/x", "rm -rf /tmp/$X", "rm -rf /tmp/a ~/Projects", "rm -rf /tmp/a && rm -rf src", "rm -rf /tmp/a; rm -r $(pwd)", "rm -rf /tmpfoo"].map(bash),
 		bash(`psql "$DB" -c "DROP TABLE amocrm_loss_reasons"`),
 		bash(`psql "$DB" -c 'delete from tasks where id = 1'`),
 		bash("git push --force origin feature"),
@@ -311,6 +313,11 @@ try {
 		bash("grep -n mcp__n8n_archive_workflow notes.md"),
 		bash("mcp__n8n_archive_workflow --help"),
 		["read", { path: "/tmp/DROP TABLE.txt" }],
+		bash("rm -rf /private/tmp/rpk_x"),
+		bash("cd ~/x && python gen/shots.py /private/tmp/rpk_icons 040 && rm -rf /private/tmp/rpk_x"),
+		bash(`rm -rf "$TMPDIR"/build /tmp/a 2>/dev/null`),
+		bash(`rm -r -f -- "\${TMPDIR}/x" /tmp/b > /dev/null`),
+		bash(`rm -rf ${join(tmpdir(), "omp-scratch")}`),
 	];
 	for (const [tool, input] of harmless) assert.equal(destructiveOp(tool, input), null, JSON.stringify(input));
 
