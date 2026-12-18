@@ -46,9 +46,9 @@ OMP даёт кешируемый доступ к GitHub дешевле, чем 
 | --- | --- |
 | Прочитать issue или PR с комментариями | `read issue://<N>`, `read pr://<N>`; чужой репозиторий — `pr://<owner>/<repo>/<N>` |
 | Посмотреть дифф PR | `read pr://<N>/diff` — список файлов, `pr://<N>/diff/<i>` — срез по файлу, `pr://<N>/diff/all` — целиком |
-| Поиск с фильтрами по датам и авторам | `xd://github`, `op: search_issues \| search_prs \| search_code \| search_commits \| search_repos`, поля `since`, `until`, `dateField` |
-| Прочитать файл из репозитория GitHub | `xd://github`, `op: file_read` — обязательно вместо `curl` и `wget` |
-| Забрать PR для локальной проверки | `xd://github`, `op: pr_checkout` — уходит в отдельный worktree, рабочее дерево не трогается |
+| Поиск с фильтрами по датам и авторам | bash-команда `github --op search_issues \| search_prs \| search_code \| search_commits \| search_repos`, поля `since`, `until`, `dateField` |
+| Прочитать файл из репозитория GitHub | `github --op file_read` — обязательно вместо `curl` и `wget` |
+| Забрать PR для локальной проверки | `github --op pr_checkout` — уходит в отдельный worktree, рабочее дерево не трогается |
 | Прочитать документацию или статью по ссылке | `read <URL>` — reader-mode, чистый текст |
 | Разобрать исходники библиотеки под вопрос | субагент `librarian` |
 | Параллельное независимое исследование | `task` с `agent: scout`, одним батчем `tasks[]` |
